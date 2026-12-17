@@ -3,6 +3,7 @@ use crate::api::models::*;
 use crate::art::{CoverArtRenderer, RenderedArt};
 use crate::config::AppConfig;
 use anyhow::Result;
+use rand::seq::SliceRandom;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -291,6 +292,7 @@ impl PlaybackEngine {
                     active: track.is_some() || raw.device.is_some(),
                     is_playing: raw.is_playing,
                     shuffle_state: raw.shuffle_state,
+                    smart_shuffle: raw.smart_shuffle,
                     repeat_state: if raw.repeat_state.is_empty() {
                         "off".to_string()
                     } else {
@@ -302,12 +304,13 @@ impl PlaybackEngine {
                     is_liked: if same_track { prev_snap.is_liked } else { false },
                     track,
                     device: raw.device,
-                    context_uri: raw.context.map(|c| c.uri),
+                    context_uri: raw.context.map(|c| c.uri).filter(|u| !u.is_empty()),
                     cover_png_path: if same_track {
                         prev_snap.cover_png_path.clone()
                     } else {
                         None
                     },
+                    disallows: raw.actions.disallows,
                 }
             }
         };
@@ -503,41 +506,244 @@ impl PlaybackEngine {
         Ok(self.snapshot().await)
     }
 
+    async fn active_device_id(&self) -> Option<String> {
+        self.snapshot
+            .read()
+            .await
+            .device
+            .as_ref()
+            .and_then(|d| d.id.clone())
+            .filter(|id| !id.is_empty())
+    }
+
     pub async fn toggle_shuffle(&self, explicit: Option<bool>) -> Result<PlayerSnapshot> {
-        let next_state = {
+        if self.is_mock() {
             let mut guard = self.snapshot.write().await;
-            let s = explicit.unwrap_or(!guard.shuffle_state);
-            guard.shuffle_state = s;
+            guard.shuffle_state = explicit.unwrap_or(!guard.shuffle_state);
             let snap = guard.clone();
             self.notify_all("state.updated", serde_json::to_value(&snap)?);
-            s
-        };
-
-        if !self.is_mock() {
-            self.client.set_shuffle(next_state, None).await?;
-            self.schedule_sync(350);
+            return Ok(snap);
         }
-        Ok(self.snapshot().await)
+
+        // Refresh snapshot first if we have no active session cached yet
+        let mut prev_snap = self.snapshot.read().await.clone();
+        if !prev_snap.active || prev_snap.device.is_none() {
+            if let Ok(fresh) = self.sync_from_spotify().await {
+                prev_snap = fresh;
+            }
+        }
+
+        if !prev_snap.active {
+            anyhow::bail!("No hay ningún dispositivo Spotify activo. Inicia reproducción primero.");
+        }
+        if prev_snap
+            .track
+            .as_ref()
+            .map(|t| t.is_episode)
+            .unwrap_or(false)
+        {
+            anyhow::bail!("Spotify no permite activar Shuffle durante un episodio de podcast.");
+        }
+        if prev_snap.smart_shuffle {
+            anyhow::bail!(
+                "Smart Shuffle (✨) está activo en la app de Spotify. La Web API oficial bloquea modificarlo remotamente; cámbialo a Shuffle normal o Apagado en la app de Spotify."
+            );
+        }
+
+        let dev_id = prev_snap
+            .device
+            .as_ref()
+            .and_then(|d| d.id.clone())
+            .filter(|s| !s.is_empty());
+        let next_state = explicit.unwrap_or(!prev_snap.shuffle_state);
+
+        {
+            let mut guard = self.snapshot.write().await;
+            guard.shuffle_state = next_state;
+            let snap = guard.clone();
+            self.notify_all("state.updated", serde_json::to_value(&snap)?);
+        }
+
+        match self.client.set_shuffle(next_state, dev_id.as_deref()).await {
+            Ok(()) => {
+                self.schedule_sync(350);
+                Ok(self.snapshot().await)
+            }
+            Err(first_err) => {
+                let err_msg = format!("{first_err:#}");
+
+                // Auto-recovery when `context == null` (Spotify blocks native `/me/player/shuffle` with 403
+                // when playing ad-hoc `uris` lists like Liked Songs / Top Tracks or an isolated track):
+                // 1) If turning shuffle ON and there are multiple upcoming tracks in the queue, shuffle the
+                //    remaining queue URIs in Rust while keeping the current track playing at exact `progress_ms`!
+                // 2) Otherwise, if playing a single isolated track, promote it to its Album `context_uri` and retry!
+                if err_msg.contains("Restriction violated") && prev_snap.context_uri.is_none() {
+                    if let Some(ref trk) = prev_snap.track {
+                        if !trk.uri.is_empty() && !trk.is_local {
+                            if next_state {
+                                if let Ok(q) = self.client.get_queue().await {
+                                    let mut upcoming: Vec<String> = q
+                                        .queue
+                                        .into_iter()
+                                        .map(|t| t.uri)
+                                        .filter(|u| !u.is_empty() && u != &trk.uri)
+                                        .take(49)
+                                        .collect();
+
+                                    if upcoming.len() > 1 {
+                                        log::info!(
+                                            "Context is null; shuffling {} upcoming queue tracks in Rust...",
+                                            upcoming.len()
+                                        );
+                                        upcoming.shuffle(&mut rand::thread_rng());
+                                        let mut uris = Vec::with_capacity(upcoming.len() + 1);
+                                        uris.push(trk.uri.clone());
+                                        uris.extend(upcoming);
+
+                                        let shuffle_queue_cmd = PlayCommand {
+                                            uris: Some(uris),
+                                            offset_position: Some(0),
+                                            position_ms: Some(prev_snap.progress_ms),
+                                            device_id: dev_id.clone(),
+                                            ..PlayCommand::default()
+                                        };
+                                        if self.client.play(&shuffle_queue_cmd).await.is_ok() {
+                                            if !prev_snap.is_playing {
+                                                let _ = self.client.pause(dev_id.as_deref()).await;
+                                            }
+                                            self.schedule_sync(350);
+                                            return Ok(self.snapshot().await);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(ref album_uri) =
+                                trk.album_uri.as_ref().filter(|u| !u.is_empty())
+                            {
+                                log::info!(
+                                    "Promoting contextless track '{}' to album context '{}' so Shuffle is permitted...",
+                                    trk.name,
+                                    album_uri
+                                );
+                                let promote_cmd = PlayCommand {
+                                    context_uri: Some((*album_uri).clone()),
+                                    offset_uri: Some(trk.uri.clone()),
+                                    position_ms: Some(prev_snap.progress_ms),
+                                    device_id: dev_id.clone(),
+                                    ..PlayCommand::default()
+                                };
+                                if self.client.play(&promote_cmd).await.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(280)).await;
+                                    if self
+                                        .client
+                                        .set_shuffle(next_state, dev_id.as_deref())
+                                        .await
+                                        .is_ok()
+                                    {
+                                        if !prev_snap.is_playing {
+                                            let _ = self.client.pause(dev_id.as_deref()).await;
+                                        }
+                                        self.schedule_sync(300);
+                                        return Ok(self.snapshot().await);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Roll back optimistic state immediately so the UI badge stays accurate
+                {
+                    let mut guard = self.snapshot.write().await;
+                    guard.shuffle_state = prev_snap.shuffle_state;
+                    let snap = guard.clone();
+                    self.notify_all("state.updated", serde_json::to_value(&snap)?);
+                }
+                self.trigger_sync();
+
+                // Re-sync and diagnose exact Spotify restriction reason for the user
+                if err_msg.contains("Restriction violated") {
+                    let latest = self.sync_from_spotify().await.unwrap_or(prev_snap);
+                    if latest.smart_shuffle {
+                        anyhow::bail!(
+                            "Smart Shuffle (✨) está activo en la app de Spotify. Desactívalo en la app oficial para controlar Shuffle vía Web API."
+                        );
+                    }
+                    if latest
+                        .device
+                        .as_ref()
+                        .map(|d| d.is_restricted)
+                        .unwrap_or(false)
+                    {
+                        anyhow::bail!(
+                            "El dispositivo actual restringe comandos externos de Shuffle vía Web API."
+                        );
+                    }
+                    if latest.disallows.toggling_shuffle || latest.context_uri.is_none() {
+                        anyhow::bail!(
+                            "Spotify bloquea Shuffle en este contexto (p. ej. Radio, Autoplay, DJ o cola sin contexto). Reproduce una Playlist o Álbum primero."
+                        );
+                    }
+                }
+
+                Err(first_err)
+            }
+        }
     }
 
     pub async fn cycle_repeat(&self, explicit: Option<String>) -> Result<PlayerSnapshot> {
-        let next_state = {
+        if self.is_mock() {
             let mut guard = self.snapshot.write().await;
             let s = explicit.unwrap_or_else(|| match guard.repeat_state.as_str() {
                 "off" => "context".to_string(),
                 "context" => "track".to_string(),
                 _ => "off".to_string(),
             });
-            guard.repeat_state = s.clone();
+            guard.repeat_state = s;
             let snap = guard.clone();
             self.notify_all("state.updated", serde_json::to_value(&snap)?);
-            s
-        };
-
-        if !self.is_mock() {
-            self.client.set_repeat(&next_state, None).await?;
-            self.schedule_sync(350);
+            return Ok(snap);
         }
+
+        let prev_snap = self.snapshot.read().await.clone();
+        let next_state = explicit.unwrap_or_else(|| match prev_snap.repeat_state.as_str() {
+            "off" => {
+                if prev_snap.disallows.toggling_repeat_context {
+                    "track".to_string()
+                } else {
+                    "context".to_string()
+                }
+            }
+            "context" => {
+                if prev_snap.disallows.toggling_repeat_track {
+                    "off".to_string()
+                } else {
+                    "track".to_string()
+                }
+            }
+            _ => "off".to_string(),
+        });
+
+        let dev_id = self.active_device_id().await;
+        {
+            let mut guard = self.snapshot.write().await;
+            guard.repeat_state = next_state.clone();
+            let snap = guard.clone();
+            self.notify_all("state.updated", serde_json::to_value(&snap)?);
+        }
+
+        if let Err(err) = self.client.set_repeat(&next_state, dev_id.as_deref()).await {
+            {
+                let mut guard = self.snapshot.write().await;
+                guard.repeat_state = prev_snap.repeat_state;
+                let snap = guard.clone();
+                self.notify_all("state.updated", serde_json::to_value(&snap)?);
+            }
+            self.trigger_sync();
+            return Err(err);
+        }
+        self.schedule_sync(350);
         Ok(self.snapshot().await)
     }
 
@@ -607,6 +813,7 @@ pub fn build_mock_snapshot() -> PlayerSnapshot {
         active: true,
         is_playing: true,
         shuffle_state: false,
+        smart_shuffle: false,
         repeat_state: "context".to_string(),
         progress_ms: 134_000,
         duration_ms: 345_000,
@@ -636,6 +843,7 @@ pub fn build_mock_snapshot() -> PlayerSnapshot {
         }),
         context_uri: Some("spotify:album:mock-discovery".to_string()),
         cover_png_path: None,
+        disallows: PlaybackDisallows::default(),
     }
 }
 

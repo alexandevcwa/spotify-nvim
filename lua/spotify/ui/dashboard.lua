@@ -459,7 +459,8 @@ function M.render_header()
   push_right("")
 
   -- Row 8: Centered Transport & Mode Status Badges
-  local shuf_txt = snap.shuffle_state and " Shuffle:ON" or " Shuffle:OFF"
+  local shuf_txt = snap.smart_shuffle and "✨ Smart:ON"
+    or (snap.shuffle_state and " Shuffle:ON" or " Shuffle:OFF")
   local play_txt = snap.is_playing and " Pause" or " Play"
   local rep_map = { off = " Repeat:OFF", context = " Repeat:ALL", track = "󰑘 Repeat:ONE" }
   local rep_txt = rep_map[snap.repeat_state] or " Repeat:OFF"
@@ -943,7 +944,7 @@ local function setup_keymaps(buf)
   end, "Ver canciones de la Playlist")
 
   map("<CR>", function()
-    local item = selected_item()
+    local item, sel_idx = selected_item()
     if not item then
       return
     end
@@ -954,7 +955,31 @@ local function setup_keymaps(buf)
           offset_uri = item.uri,
         })
       else
-        ipc.request("player.play", { uris = { item.uri } })
+        -- Collect all track URIs in the active list (Favoritos / Top / Recientes / Cola)
+        -- so playback continues through the full list and supports shuffling!
+        local list_uris = {}
+        local target_pos = 0
+        for _, entry in ipairs(tab_items) do
+          if entry.kind == "track" and entry.uri and entry.uri ~= "" and not entry.is_local then
+            table.insert(list_uris, entry.uri)
+            if #list_uris == sel_idx or (target_pos == 0 and entry.uri == item.uri) then
+              target_pos = #list_uris - 1
+            end
+          end
+        end
+        if #list_uris > 1 then
+          ipc.request("player.play", {
+            uris = list_uris,
+            offset_position = target_pos,
+          })
+        elseif item.album_uri and item.album_uri ~= "" then
+          ipc.request("player.play", {
+            context_uri = item.album_uri,
+            offset_uri = item.uri,
+          })
+        else
+          ipc.request("player.play", { uris = { item.uri } })
+        end
       end
     elseif item.kind == "playlist" and item.uri then
       ipc.request("player.play", { context_uri = item.uri })

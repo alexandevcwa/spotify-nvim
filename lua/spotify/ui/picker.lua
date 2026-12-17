@@ -89,6 +89,20 @@ local function open_picker(opts)
   end)
 end
 
+local function collect_track_uris(items, chosen_idx, chosen_uri)
+  local uris = {}
+  local pos = 0
+  for idx, it in ipairs(items or {}) do
+    if it.kind == "track" and it.uri and it.uri ~= "" then
+      table.insert(uris, it.uri)
+      if idx == chosen_idx or (pos == 0 and it.uri == chosen_uri) then
+        pos = #uris - 1
+      end
+    end
+  end
+  return uris, pos
+end
+
 local function track_to_picker_item(idx, trk, playlist_uri)
   local dur = state.format_ms(trk.duration_ms or 0)
   local badge = trk.is_episode and " Podcast" or "🎵 Track"
@@ -98,6 +112,7 @@ local function track_to_picker_item(idx, trk, playlist_uri)
     name = trk.name,
     uri = trk.uri,
     track_id = trk.id,
+    album_uri = trk.album_uri,
     playlist_uri = playlist_uri,
     text = string.format("[%s] %s — %s (%s)", dur, trk.name or "", trk.artist or "", trk.album or ""),
     preview_lines = {
@@ -191,7 +206,14 @@ function M.search(initial_query)
         items = items,
         on_confirm = function(choice)
           if choice.kind == "track" then
-            ipc.request("player.play", { uris = { choice.uri } })
+            if choice.album_uri and choice.album_uri ~= "" then
+              ipc.request("player.play", {
+                context_uri = choice.album_uri,
+                offset_uri = choice.uri,
+              })
+            else
+              ipc.request("player.play", { uris = { choice.uri } })
+            end
           elseif choice.uri then
             ipc.request("player.play", { context_uri = choice.uri })
           end
@@ -292,7 +314,12 @@ function M.liked()
       title = " Canciones Favoritas (Liked Songs)",
       items = items,
       on_confirm = function(choice)
-        ipc.request("player.play", { uris = { choice.uri } })
+        local uris, pos = collect_track_uris(items, choice.idx, choice.uri)
+        if #uris > 1 then
+          ipc.request("player.play", { uris = uris, offset_position = pos })
+        else
+          ipc.request("player.play", { uris = { choice.uri } })
+        end
       end,
     })
   end)
@@ -317,7 +344,12 @@ function M.queue()
       title = "󰲸 Cola de Reproducción (Queue)",
       items = items,
       on_confirm = function(choice)
-        ipc.request("player.play", { uris = { choice.uri } })
+        local uris, pos = collect_track_uris(items, choice.idx, choice.uri)
+        if #uris > 1 then
+          ipc.request("player.play", { uris = uris, offset_position = pos })
+        else
+          ipc.request("player.play", { uris = { choice.uri } })
+        end
       end,
     })
   end)
@@ -338,7 +370,12 @@ function M.top(time_range)
       title = "󰄧 Mis Top Tracks (" .. range .. ")",
       items = items,
       on_confirm = function(choice)
-        ipc.request("player.play", { uris = { choice.uri } })
+        local uris, pos = collect_track_uris(items, choice.idx, choice.uri)
+        if #uris > 1 then
+          ipc.request("player.play", { uris = uris, offset_position = pos })
+        else
+          ipc.request("player.play", { uris = { choice.uri } })
+        end
       end,
     })
   end)

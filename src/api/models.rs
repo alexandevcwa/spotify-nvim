@@ -229,6 +229,24 @@ pub struct PlaybackContext {
     pub uri: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackDisallows {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub toggling_shuffle: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub toggling_repeat_context: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub toggling_repeat_track: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub seeking: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PlaybackActions {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub disallows: PlaybackDisallows,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawPlaybackState {
     #[serde(default)]
@@ -237,6 +255,8 @@ pub struct RawPlaybackState {
     pub repeat_state: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub shuffle_state: bool,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub smart_shuffle: bool,
     #[serde(default)]
     pub context: Option<PlaybackContext>,
     #[serde(default)]
@@ -245,6 +265,8 @@ pub struct RawPlaybackState {
     pub is_playing: bool,
     #[serde(default)]
     pub item: Option<RawPlayableObject>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub actions: PlaybackActions,
 }
 
 /// Complete, UI-ready player snapshot pushed in real time to all connected Neovim instances.
@@ -255,6 +277,8 @@ pub struct PlayerSnapshot {
     pub active: bool,
     pub is_playing: bool,
     pub shuffle_state: bool,
+    #[serde(default)]
+    pub smart_shuffle: bool,
     pub repeat_state: String,
     pub progress_ms: u64,
     pub duration_ms: u64,
@@ -264,6 +288,8 @@ pub struct PlayerSnapshot {
     pub device: Option<DeviceInfo>,
     pub context_uri: Option<String>,
     pub cover_png_path: Option<String>,
+    #[serde(default)]
+    pub disallows: PlaybackDisallows,
 }
 
 impl Default for PlayerSnapshot {
@@ -274,6 +300,7 @@ impl Default for PlayerSnapshot {
             active: false,
             is_playing: false,
             shuffle_state: false,
+            smart_shuffle: false,
             repeat_state: "off".to_string(),
             progress_ms: 0,
             duration_ms: 0,
@@ -283,6 +310,7 @@ impl Default for PlayerSnapshot {
             device: None,
             context_uri: None,
             cover_png_path: None,
+            disallows: PlaybackDisallows::default(),
         }
     }
 }
@@ -691,5 +719,28 @@ mod tests {
         assert_eq!(pl.owner, "rmachicm");
         assert_eq!(pl.total_tracks, 0);
         assert_eq!(pl.cover_url, None);
+    }
+
+    #[test]
+    fn test_playback_state_smart_shuffle_and_disallows() {
+        let state_json = r#"{
+            "is_playing": true,
+            "shuffle_state": true,
+            "smart_shuffle": true,
+            "repeat_state": "off",
+            "context": null,
+            "actions": {
+                "disallows": {
+                    "toggling_shuffle": true,
+                    "toggling_repeat_context": true,
+                    "toggling_repeat_track": false
+                }
+            }
+        }"#;
+        let parsed: RawPlaybackState = serde_json::from_str(state_json).unwrap();
+        assert!(parsed.smart_shuffle);
+        assert!(parsed.actions.disallows.toggling_shuffle);
+        assert!(parsed.actions.disallows.toggling_repeat_context);
+        assert!(!parsed.actions.disallows.toggling_repeat_track);
     }
 }
