@@ -1,0 +1,33 @@
+[package]
+name = "spotify-nvim"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-efficient Spotify Web API async daemon and UI integration for Neovim & LazyVim"
+license = "MIT"
+
+[[bin]]
+name = "spotify-nvimd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "=4.5.60", features = ["derive", "env"] }
+dirs = "7.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+log = "0.4"
+open = "5.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.54", features = ["full"] }
+toml = "0.8"
+url = "2.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
