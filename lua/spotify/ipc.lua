@@ -215,6 +215,7 @@ function M.connect(on_connected)
 
     pipe = candidate
     connecting = false
+    spawned_once = false
     state.set_connected(true)
     start_reading()
     vim.schedule(function()

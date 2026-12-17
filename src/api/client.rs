@@ -364,12 +364,12 @@ impl SpotifyClient {
     }
 
     // -------------------------------------------------------------------------
-    // Playlists (2026 Personal Tier compliant: uses `/me/playlists`)
+    // Playlists (2026 Personal Tier compliant: uses `/me/playlists` & `/playlists/{id}/items`)
     // -------------------------------------------------------------------------
 
     pub async fn get_user_playlists(&self, limit: u32, offset: u32) -> Result<Vec<PlaylistInfo>> {
         let clamped = limit.clamp(1, 50);
-        let page: PagingObject<Option<RawPlaylistSimplified>> = self
+        let page: PagingObject<RawPlaylistSimplified> = self
             .get_json(
                 "/me/playlists",
                 &[
@@ -378,12 +378,7 @@ impl SpotifyClient {
                 ],
             )
             .await?;
-        Ok(page
-            .items
-            .into_iter()
-            .flatten()
-            .map(|p| p.into_info())
-            .collect())
+        Ok(page.items.into_iter().map(|p| p.into_info()).collect())
     }
 
     pub async fn get_playlist_tracks(
@@ -393,17 +388,24 @@ impl SpotifyClient {
         offset: u32,
     ) -> Result<Vec<TrackInfo>> {
         let clamped = limit.clamp(1, 50);
-        let path = format!("/playlists/{}/tracks", encode_segment(playlist_id));
-        let page: PagingObject<RawPlaylistTrackItem> = self
-            .get_json(
-                &path,
-                &[
-                    ("limit", clamped.to_string()),
-                    ("offset", offset.to_string()),
-                    ("additional_types", "track,episode".to_string()),
-                ],
-            )
-            .await?;
+        let encoded_id = encode_segment(playlist_id);
+        let query = [
+            ("limit", clamped.to_string()),
+            ("offset", offset.to_string()),
+            ("additional_types", "track,episode".to_string()),
+        ];
+
+        // Feb 2026 official endpoint `/playlists/{id}/items` with automatic fallback to `/tracks`
+        let items_path = format!("/playlists/{encoded_id}/items");
+        let page: PagingObject<RawPlaylistTrackItem> =
+            match self.get_json(&items_path, &query).await {
+                Ok(p) => p,
+                Err(_) => {
+                    let legacy_path = format!("/playlists/{encoded_id}/tracks");
+                    self.get_json(&legacy_path, &query).await?
+                }
+            };
+
         Ok(page
             .items
             .into_iter()
@@ -432,19 +434,40 @@ impl SpotifyClient {
     }
 
     pub async fn add_to_playlist(&self, playlist_id: &str, uris: &[String]) -> Result<()> {
-        let path = format!("/playlists/{}/tracks", encode_segment(playlist_id));
+        let encoded_id = encode_segment(playlist_id);
+        let items_path = format!("/playlists/{encoded_id}/items");
         let body = json!({ "uris": uris });
-        let _ = self.send_raw(Method::POST, &path, &[], Some(body)).await?;
+        if self
+            .send_raw(Method::POST, &items_path, &[], Some(body.clone()))
+            .await
+            .is_err()
+        {
+            let legacy_path = format!("/playlists/{encoded_id}/tracks");
+            let _ = self
+                .send_raw(Method::POST, &legacy_path, &[], Some(body))
+                .await?;
+        }
         Ok(())
     }
 
     pub async fn remove_from_playlist(&self, playlist_id: &str, uris: &[String]) -> Result<()> {
-        let path = format!("/playlists/{}/tracks", encode_segment(playlist_id));
-        let tracks: Vec<Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
-        let body = json!({ "tracks": tracks });
-        let _ = self
-            .send_raw(Method::DELETE, &path, &[], Some(body))
-            .await?;
+        let encoded_id = encode_segment(playlist_id);
+        let entries: Vec<Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
+
+        // Feb 2026 schema uses `{ "items": [{ "uri": ... }] }` on `/playlists/{id}/items`
+        let items_path = format!("/playlists/{encoded_id}/items");
+        let body_2026 = json!({ "items": entries });
+        if self
+            .send_raw(Method::DELETE, &items_path, &[], Some(body_2026))
+            .await
+            .is_err()
+        {
+            let legacy_path = format!("/playlists/{encoded_id}/tracks");
+            let body_legacy = json!({ "tracks": entries });
+            let _ = self
+                .send_raw(Method::DELETE, &legacy_path, &[], Some(body_legacy))
+                .await?;
+        }
         Ok(())
     }
 
@@ -541,53 +564,23 @@ impl SpotifyClient {
         Ok(SearchBundle {
             tracks: raw
                 .tracks
-                .map(|p| {
-                    p.items
-                        .into_iter()
-                        .flatten()
-                        .map(|t| t.into_track_info())
-                        .collect()
-                })
+                .map(|p| p.items.into_iter().map(|t| t.into_track_info()).collect())
                 .unwrap_or_default(),
             albums: raw
                 .albums
-                .map(|p| {
-                    p.items
-                        .into_iter()
-                        .flatten()
-                        .map(|a| a.into_info())
-                        .collect()
-                })
+                .map(|p| p.items.into_iter().map(|a| a.into_info()).collect())
                 .unwrap_or_default(),
             artists: raw
                 .artists
-                .map(|p| {
-                    p.items
-                        .into_iter()
-                        .flatten()
-                        .map(|a| a.into_info())
-                        .collect()
-                })
+                .map(|p| p.items.into_iter().map(|a| a.into_info()).collect())
                 .unwrap_or_default(),
             playlists: raw
                 .playlists
-                .map(|p| {
-                    p.items
-                        .into_iter()
-                        .flatten()
-                        .map(|pl| pl.into_info())
-                        .collect()
-                })
+                .map(|p| p.items.into_iter().map(|pl| pl.into_info()).collect())
                 .unwrap_or_default(),
             episodes: raw
                 .episodes
-                .map(|p| {
-                    p.items
-                        .into_iter()
-                        .flatten()
-                        .map(|ep| ep.into_track_info())
-                        .collect()
-                })
+                .map(|p| p.items.into_iter().map(|ep| ep.into_track_info()).collect())
                 .unwrap_or_default(),
         })
     }

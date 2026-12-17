@@ -1,8 +1,29 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Deserializes explicit JSON `null` (as well as missing fields when paired with `#[serde(default)]`)
+/// into `T::default()` (`""`, `false`, `0`, empty struct, etc.).
+pub fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserializes a JSON array that may itself be `null` (e.g. `"images": null` on empty Spotify playlists)
+/// OR contain `null` elements inside the sequence (e.g. `"items": [null, {...}]`) into a clean `Vec<T>`.
+pub fn vec_skip_nulls<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let opt = Option::<Vec<Option<T>>>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default().into_iter().flatten().collect())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageObject {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub url: String,
     #[serde(default)]
     pub height: Option<u32>,
@@ -14,7 +35,7 @@ pub struct ImageObject {
 pub struct ArtistSimplified {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
     #[serde(default)]
     pub uri: Option<String>,
@@ -24,7 +45,7 @@ pub struct ArtistSimplified {
 pub struct AlbumSimplified {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
     #[serde(default)]
     pub uri: Option<String>,
@@ -32,9 +53,9 @@ pub struct AlbumSimplified {
     pub release_date: Option<String>,
     #[serde(default)]
     pub total_tracks: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub images: Vec<ImageObject>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub artists: Vec<ArtistSimplified>,
 }
 
@@ -42,40 +63,40 @@ pub struct AlbumSimplified {
 pub struct ShowSimplified {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
     #[serde(default)]
     pub publisher: Option<String>,
     #[serde(default)]
     pub uri: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub images: Vec<ImageObject>,
 }
 
 /// Raw track OR podcast episode returned by Spotify Web API (`/me/player?additional_types=track,episode`,
-/// `/search`, `/playlists/{id}/tracks`, `/me/player/queue`, `/me/tracks`, etc.).
-/// All fields use `#[serde(default)]` to stay resilient against 2026 Personal Tier field removals (e.g. `popularity`).
+/// `/search`, `/playlists/{id}/items`, `/me/player/queue`, `/me/tracks`, etc.).
+/// All fields tolerate both omission and explicit `null` values per 2026 Personal Tier responses.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RawPlayableObject {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
     #[serde(default)]
     pub uri: Option<String>,
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "null_to_default")]
     pub item_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub duration_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_local: bool,
     // Track fields
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub artists: Vec<ArtistSimplified>,
     #[serde(default)]
     pub album: Option<AlbumSimplified>,
     // Episode fields
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub images: Vec<ImageObject>,
     #[serde(default)]
     pub show: Option<ShowSimplified>,
@@ -85,7 +106,8 @@ pub struct RawPlayableObject {
 
 impl RawPlayableObject {
     pub fn into_track_info(self) -> TrackInfo {
-        let is_episode = self.item_type == "episode" || (self.artists.is_empty() && self.show.is_some());
+        let is_episode =
+            self.item_type == "episode" || (self.artists.is_empty() && self.show.is_some());
 
         let artist = if !self.artists.is_empty() {
             self.artists
@@ -158,14 +180,10 @@ pub fn pick_best_image(images: &[ImageObject]) -> Option<String> {
     }
     images
         .iter()
-        .find(|img| {
-            img.width
-                .map(|w| (200..=400).contains(&w))
-                .unwrap_or(false)
-        })
-        .or_else(|| images.first())
+        .filter(|img| !img.url.is_empty())
+        .find(|img| img.width.map(|w| (200..=400).contains(&w)).unwrap_or(false))
+        .or_else(|| images.iter().find(|img| !img.url.is_empty()))
         .map(|img| img.url.clone())
-        .filter(|u| !u.is_empty())
 }
 
 /// Normalized track/episode payload sent over IPC to Neovim Lua UI.
@@ -187,27 +205,27 @@ pub struct TrackInfo {
 pub struct DeviceInfo {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_active: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_private_session: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_restricted: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "null_to_default")]
     pub device_type: String,
     #[serde(default)]
     pub volume_percent: Option<u8>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub supports_volume: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlaybackContext {
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "null_to_default")]
     pub context_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub uri: String,
 }
 
@@ -215,15 +233,15 @@ pub struct PlaybackContext {
 pub struct RawPlaybackState {
     #[serde(default)]
     pub device: Option<DeviceInfo>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub repeat_state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub shuffle_state: bool,
     #[serde(default)]
     pub context: Option<PlaybackContext>,
     #[serde(default)]
     pub progress_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_playing: bool,
     #[serde(default)]
     pub item: Option<RawPlayableObject>,
@@ -269,17 +287,17 @@ impl Default for PlayerSnapshot {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DevicesEnvelope {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub devices: Vec<DeviceInfo>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct RawQueueResponse {
     #[serde(default)]
     pub currently_playing: Option<RawPlayableObject>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub queue: Vec<RawPlayableObject>,
 }
 
@@ -289,21 +307,28 @@ pub struct QueueSnapshot {
     pub queue: Vec<TrackInfo>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub struct PagingObject<T> {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub items: Vec<T>,
+}
+
+impl<T> Default for PagingObject<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PlaylistTracksRef {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub total: u32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PlaylistOwner {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
     #[serde(default)]
     pub display_name: Option<String>,
@@ -311,25 +336,26 @@ pub struct PlaylistOwner {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawPlaylistSimplified {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub uri: String,
     #[serde(default)]
     pub public: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub collaborative: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub owner: PlaylistOwner,
     #[serde(default)]
     pub tracks: Option<PlaylistTracksRef>,
     #[serde(default)]
     pub items: Option<PlaylistTracksRef>,
-    #[serde(default)]
+    /// Spotify returns `"images": null` (not `[]`) when a user playlist is empty or has no cover art!
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub images: Vec<ImageObject>,
 }
 
@@ -348,11 +374,7 @@ pub struct PlaylistInfo {
 
 impl RawPlaylistSimplified {
     pub fn into_info(self) -> PlaylistInfo {
-        let total_tracks = self
-            .tracks
-            .or(self.items)
-            .map(|t| t.total)
-            .unwrap_or(0);
+        let total_tracks = self.tracks.or(self.items).map(|t| t.total).unwrap_or(0);
         let owner = self
             .owner
             .display_name
@@ -398,10 +420,17 @@ pub struct RawPlayHistoryItem {
     pub track: Option<RawPlayableObject>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub struct CursorPaging<T> {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub items: Vec<T>,
+}
+
+impl<T> Default for CursorPaging<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -437,15 +466,15 @@ impl AlbumSimplified {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawArtistFull {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub genres: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vec_skip_nulls")]
     pub images: Vec<ImageObject>,
 }
 
@@ -473,15 +502,15 @@ impl RawArtistFull {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RawSearchResponse {
     #[serde(default)]
-    pub tracks: Option<PagingObject<Option<RawPlayableObject>>>,
+    pub tracks: Option<PagingObject<RawPlayableObject>>,
     #[serde(default)]
-    pub albums: Option<PagingObject<Option<AlbumSimplified>>>,
+    pub albums: Option<PagingObject<AlbumSimplified>>,
     #[serde(default)]
-    pub artists: Option<PagingObject<Option<RawArtistFull>>>,
+    pub artists: Option<PagingObject<RawArtistFull>>,
     #[serde(default)]
-    pub playlists: Option<PagingObject<Option<RawPlaylistSimplified>>>,
+    pub playlists: Option<PagingObject<RawPlaylistSimplified>>,
     #[serde(default)]
-    pub episodes: Option<PagingObject<Option<RawPlayableObject>>>,
+    pub episodes: Option<PagingObject<RawPlayableObject>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -511,7 +540,7 @@ pub struct PlayCommand {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserProfile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
     #[serde(default)]
     pub display_name: Option<String>,
@@ -565,7 +594,10 @@ mod tests {
         assert_eq!(info.name, "Veridis Quo");
         assert_eq!(info.artist, "Daft Punk");
         assert_eq!(info.album, "Discovery");
-        assert_eq!(info.cover_url.as_deref(), Some("https://i.scdn.co/image/med"));
+        assert_eq!(
+            info.cover_url.as_deref(),
+            Some("https://i.scdn.co/image/med")
+        );
         assert!(!info.is_episode);
 
         let episode_json = r#"{
@@ -589,7 +621,6 @@ mod tests {
 
     #[test]
     fn test_search_response_tolerates_null_entries_in_playlists() {
-        // Spotify API frequently returns `null` entries inside `playlists.items` array
         let search_json = r#"{
             "playlists": {
                 "items": [
@@ -612,11 +643,53 @@ mod tests {
             .unwrap()
             .items
             .into_iter()
-            .flatten()
             .map(|p| p.into_info())
             .collect();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "Coding Focus");
         assert_eq!(items[0].total_tracks, 75);
+    }
+
+    #[test]
+    fn test_me_playlists_with_null_images_and_null_fields() {
+        // Regression test for exact Spotify GET /me/playlists payload where empty playlists return `"images": null`
+        let me_playlists_json = r#"{
+            "href": "https://api.spotify.com/v1/me/playlists?offset=0&limit=50",
+            "limit": 50,
+            "next": null,
+            "offset": 0,
+            "previous": null,
+            "total": 2,
+            "items": [
+                {
+                    "collaborative": false,
+                    "description": null,
+                    "external_urls": {"spotify": "https://open.spotify.com/playlist/empty123"},
+                    "href": "https://api.spotify.com/v1/playlists/empty123",
+                    "id": "empty123",
+                    "images": null,
+                    "name": "Mi Playlist Vacía",
+                    "owner": {"display_name": null, "id": "rmachicm"},
+                    "primary_color": null,
+                    "public": false,
+                    "snapshot_id": "abc",
+                    "items": {"href": "https://api.spotify.com/v1/playlists/empty123/items", "total": 0},
+                    "tracks": null,
+                    "type": "playlist",
+                    "uri": "spotify:playlist:empty123"
+                },
+                null
+            ]
+        }"#;
+
+        let page: PagingObject<RawPlaylistSimplified> =
+            serde_json::from_str(me_playlists_json).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let pl = page.items.into_iter().next().unwrap().into_info();
+        assert_eq!(pl.id, "empty123");
+        assert_eq!(pl.name, "Mi Playlist Vacía");
+        assert_eq!(pl.owner, "rmachicm");
+        assert_eq!(pl.total_tracks, 0);
+        assert_eq!(pl.cover_url, None);
     }
 }
