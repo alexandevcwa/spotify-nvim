@@ -21,7 +21,7 @@ return {
         show_when_idle = false,
       },
       dashboard = {
-        width = 94,
+        width = 98,
         height = 28,
         art_cols = 22,
         art_rows = 10,

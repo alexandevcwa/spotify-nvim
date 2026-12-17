@@ -25,7 +25,7 @@ M.defaults = {
   },
   --- Configuración del Floating Player Dashboard (<leader>mm)
   dashboard = {
-    width = 94,
+    width = 98,
     height = 28,
     art_cols = 22,
     art_rows = 10,

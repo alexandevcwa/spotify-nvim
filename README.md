@@ -63,7 +63,8 @@ Integración ultra-eficiente de **Spotify Web API (especificación 2026)** para 
 * `o` / `Backspace`: Entrar a ver las pistas de una Playlist / regresar a la lista de Playlists
 * `Q`: Añadir pista seleccionada a la cola
 * `a` / `c` / `d`: Añadir a Playlist / Crear nueva Playlist / Quitar de Playlist
-* `/`: Abrir buscador `Snacks.picker`
+* `/` / `R`: Abrir buscador `Snacks.picker` / Refrescar datos
+* `?` (o `g?`): Abrir la **Guía Completa de Atajos** dentro del reproductor
 * `q` o `Esc`: Cerrar Dashboard
 
 ---

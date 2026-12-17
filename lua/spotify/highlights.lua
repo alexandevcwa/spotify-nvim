@@ -18,6 +18,8 @@ function M.setup()
     SpotifyTabActive = { fg = "#11111B", bg = "#1DB954", bold = true },
     SpotifyTabInactive = { fg = "#BAC2DE", bg = "#313244" },
     SpotifyRowCurrent = { fg = "#1DB954", bold = true },
+    SpotifyKey = { fg = "#89DCEB", bold = true },
+    SpotifyHint = { fg = "#BAC2DE" },
     SpotifyMuted = { fg = "#6C7086" },
     SpotifyBorder = { fg = "#1DB954" },
   }

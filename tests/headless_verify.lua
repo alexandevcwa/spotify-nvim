@@ -46,6 +46,10 @@ local ipc = require("spotify.ipc")
 spotify.setup({
   socket_path = sock,
   notify_on_track_change = false,
+  dashboard = {
+    width = 94, -- Test exact 94-col user config width to guarantee zero ellipsis!
+    height = 25,
+  },
 })
 
 -- 3. Wait for async IPC connection + initial push state hydration
@@ -131,6 +135,41 @@ local header_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(header_
 local header_joined = table.concat(header_lines, "\n")
 if not header_joined:find("Veridis Quo", 1, true) then
   fail("Header buffer missing Now Playing title:\n" .. header_joined)
+end
+
+-- Verify EVERY single line in header_win fits within window width (94) and has ZERO ellipsis (`…`)!
+local hw = vim.api.nvim_win_get_width(header_win)
+for lnum, line in ipairs(header_lines) do
+  local dw = vim.fn.strdisplaywidth(line)
+  if dw > hw then
+    fail(string.format("Header line %d overflows window width (%d > %d): %s", lnum, dw, hw, line))
+  end
+  if line:find("…", 1, true) then
+    fail(string.format("Header line %d was truncated with ellipsis: %s", lnum, line))
+  end
+end
+-- Verify all 12 control instructions are visible in header_win
+for _, expected_key in ipairs({ "[Space]", "[n/p]", "[h/l]", "[+/-]", "[s]", "[r]", "[L]", "[c]", "[/]", "[1-5]", "[R]", "[?]" }) do
+  if not header_joined:find(expected_key, 1, true) then
+    fail("Header control grid missing key badge " .. expected_key .. ":\n" .. header_joined)
+  end
+end
+
+-- Verify list_win border footer fits comfortably inside border (`<= hw - 6`)
+local win_cfg = vim.api.nvim_win_get_config(list_win)
+local footer_str = type(win_cfg.footer) == "table" and win_cfg.footer[1][1] or (type(win_cfg.footer) == "string" and win_cfg.footer or "")
+if footer_str == "" or vim.fn.strdisplaywidth(footer_str) > (hw - 6) then
+  fail(string.format("Border footer invalid or too wide (%d > %d): %s", vim.fn.strdisplaywidth(footer_str), hw - 6, footer_str))
+end
+
+-- Verify `?` opens and closes the full shortcuts modal cleanly
+vim.api.nvim_feedkeys("?", "x", false)
+if #vim.api.nvim_list_wins() < 5 then
+  fail("Expected ? help popup window to open")
+end
+vim.api.nvim_feedkeys("q", "x", false)
+if vim.api.nvim_get_current_win() ~= list_win then
+  fail("Expected closing ? help popup to restore focus to list_win")
 end
 
 local dash_buf = vim.api.nvim_win_get_buf(list_win)
