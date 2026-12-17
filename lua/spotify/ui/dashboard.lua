@@ -4,15 +4,20 @@ local state = require("spotify.state")
 
 local M = {}
 
-local ns = vim.api.nvim_create_namespace("spotify_nvim_dashboard")
+local header_ns = vim.api.nvim_create_namespace("spotify_nvim_dashboard_header")
+local list_ns = vim.api.nvim_create_namespace("spotify_nvim_dashboard_list")
 
-local main_buf = nil
-local main_win = nil
+local header_buf = nil
+local header_win = nil
+local list_buf = nil
+local list_win = nil
 local art_buf = nil
 local art_win = nil
 local art_chan = nil
 local snacks_img = nil
 local last_art_key = nil
+local last_rendered_track_uri = nil
+local resize_autocmd_id = nil
 
 -- Tabs: 1=Queue, 2=Playlists, 3=Liked, 4=Top/Recent, 5=Devices
 local active_tab = 1
@@ -28,7 +33,6 @@ local top_modes = {
 local opened_playlist = nil -- { id, name, uri }
 local tab_items = {}
 local tab_loading = false
-local list_start_lnum = 15 -- 1-based line where selectable rows start
 
 local function truncate_cells(str, max_cells)
   str = (str or ""):gsub("[\r\n]", " ")
@@ -61,7 +65,10 @@ local function pad_cells(str, width)
 end
 
 function M.is_open()
-  return main_win ~= nil and vim.api.nvim_win_is_valid(main_win)
+  return list_win ~= nil
+    and vim.api.nvim_win_is_valid(list_win)
+    and header_win ~= nil
+    and vim.api.nvim_win_is_valid(header_win)
 end
 
 local function close_art()
@@ -84,24 +91,50 @@ local function close_art()
 end
 
 function M.close()
+  if resize_autocmd_id then
+    pcall(vim.api.nvim_del_autocmd, resize_autocmd_id)
+    resize_autocmd_id = nil
+  end
   close_art()
-  if main_win and vim.api.nvim_win_is_valid(main_win) then
-    pcall(vim.api.nvim_win_close, main_win, true)
+  if header_win and vim.api.nvim_win_is_valid(header_win) then
+    pcall(vim.api.nvim_win_close, header_win, true)
   end
-  main_win = nil
-  if main_buf and vim.api.nvim_buf_is_valid(main_buf) then
-    pcall(vim.api.nvim_buf_delete, main_buf, { force = true })
+  header_win = nil
+  if header_buf and vim.api.nvim_buf_is_valid(header_buf) then
+    pcall(vim.api.nvim_buf_delete, header_buf, { force = true })
   end
-  main_buf = nil
+  header_buf = nil
+
+  if list_win and vim.api.nvim_win_is_valid(list_win) then
+    pcall(vim.api.nvim_win_close, list_win, true)
+  end
+  list_win = nil
+  if list_buf and vim.api.nvim_buf_is_valid(list_buf) then
+    pcall(vim.api.nvim_buf_delete, list_buf, { force = true })
+  end
+  list_buf = nil
+  last_rendered_track_uri = nil
 end
 
 local function compute_geometry()
   local dcfg = config.options.dashboard
+  local art_rows = dcfg.art_rows or 10
+  -- art_win has rounded border (+2 rows) + 1 blank row + 1 tab bar row = art_rows + 4
+  local header_h = math.max(art_rows + 2, 10) + 2
+  local desired_total = math.max(header_h + 6, dcfg.height or 28)
+  -- Account for 3 border lines total: top of header (1) + middle divider (1) + bottom of list (1)
+  local max_total = math.max(header_h + 5, vim.o.lines - 5)
+  local total_inner_h = math.min(desired_total, max_total)
+  local list_h = math.max(5, total_inner_h - header_h)
+
   local w = math.min(dcfg.width or 94, math.max(60, vim.o.columns - 4))
-  local h = math.min(dcfg.height or 25, math.max(18, vim.o.lines - 4))
-  local row = math.max(0, math.floor((vim.o.lines - h) / 2) - 1)
-  local col = math.max(0, math.floor((vim.o.columns - w) / 2))
-  return w, h, row, col
+  local total_outer_h = header_h + list_h + 3
+  local top_row = math.max(0, math.floor((vim.o.lines - total_outer_h) / 2))
+  local col = math.max(0, math.floor((vim.o.columns - (w + 2)) / 2))
+
+  -- header_win has top border (+1) and NO bottom border (+0), so list_win starts at top_row + 1 + header_h
+  local list_row = top_row + 1 + header_h
+  return w, header_h, list_h, top_row, list_row, col
 end
 
 local function refresh_cover_art(force)
@@ -155,20 +188,22 @@ local function refresh_cover_art(force)
   end)
 end
 
-local function add_hl(buf, line0, col_start, col_end, group)
-  pcall(vim.api.nvim_buf_set_extmark, buf, ns, line0, col_start, {
+local function add_hl(buf, ns_id, line0, col_start, col_end, group)
+  pcall(vim.api.nvim_buf_set_extmark, buf, ns_id, line0, col_start, {
     end_col = col_end,
     hl_group = group,
   })
 end
 
-function M.render()
-  if not M.is_open() or not main_buf or not vim.api.nvim_buf_is_valid(main_buf) then
+--- Renders ONLY the sticky upper pane (Now Playing, Progress Bar, Transport, and Tab Bar).
+--- Runs every 1s on progress ticks without touching `list_buf` or disturbing user scroll!
+function M.render_header()
+  if not M.is_open() or not header_buf or not vim.api.nvim_buf_is_valid(header_buf) then
     return
   end
 
-  local w = vim.api.nvim_win_get_width(main_win)
-  local h = vim.api.nvim_win_get_height(main_win)
+  local w = vim.api.nvim_win_get_width(header_win)
+  local header_h = vim.api.nvim_win_get_height(header_win)
   local dcfg = config.options.dashboard
   local left_pad = (dcfg.art_cols or 22) + 6 -- space reserved on the left for docked cover art float
   local right_w = math.max(24, w - left_pad - 2)
@@ -192,7 +227,8 @@ function M.render()
   end
 
   -- Row 1: Device & Volume status
-  local dev_name = (snap.device and snap.device.name) or (snap.authenticated and "Sin dispositivo activo" or "No autenticado")
+  local dev_name = (snap.device and snap.device.name)
+    or (snap.authenticated and "Sin dispositivo activo" or "No autenticado")
   local dev_line = string.format("󰌢 %s  •   %d%%", truncate_cells(dev_name, right_w - 16), snap.volume_percent or 0)
   push_right(dev_line, { { 0, #dev_line, "SpotifyDevice" } })
 
@@ -223,7 +259,8 @@ function M.render()
 
   -- Row 5: Album / Podcast Show
   local album_icon = (trk and trk.is_episode) and "  " or "💿  "
-  local album_str = (trk and trk.album and trk.album ~= "") and (album_icon .. truncate_cells(trk.album, right_w - 6)) or ""
+  local album_str = (trk and trk.album and trk.album ~= "") and (album_icon .. truncate_cells(trk.album, right_w - 6))
+    or ""
   push_right(album_str, album_str ~= "" and { { 0, #album_str, "SpotifyAlbum" } } or nil)
 
   -- Row 6: Blank
@@ -281,21 +318,20 @@ function M.render()
   local hints = "[Space] Play/Pause  [n/p] Next/Prev  [h/l] -/+10s  [+/-] Vol  [s] Shuf  [r] Rep  [L] "
   push_right(truncate_cells(hints, right_w), { { 0, #hints, "SpotifyMuted" } })
 
-  -- Row 11: Blank under cover art
-  table.insert(lines, "")
+  -- Pad remaining rows above Tab Bar so art_win (height = art_rows + 2) sits completely inside header_win
+  while #lines < (header_h - 1) do
+    table.insert(lines, "")
+  end
 
-  -- Row 12: Divider
-  local div = " " .. string.rep("─", math.max(10, w - 2))
-  table.insert(lines, div)
-  table.insert(hls, { #lines - 1, 0, #div, "SpotifyMuted" })
-
-  -- Row 13: Interactive Tab Bar
+  -- Bottom Row of Header Pane: Interactive Tab Bar (sits directly above list_win's ├───┤ border!)
+  local count_badge = (#tab_items > 0) and string.format(" (%d)", #tab_items) or ""
   local tab_defs = {
-    " 1 󰲸 Cola ",
-    opened_playlist and (" 2 󰓇 " .. truncate_cells(opened_playlist.name, 16) .. " ") or " 2 󰓇 Playlists ",
-    " 3  Favoritos ",
-    " 4 󰄧 " .. top_modes[top_mode_idx].label .. " ",
-    " 5 󰓃 Dispositivos ",
+    " 1 󰲸 Cola" .. (active_tab == 1 and count_badge or "") .. " ",
+    opened_playlist and (" 2 󰓇 " .. truncate_cells(opened_playlist.name, 16) .. (active_tab == 2 and count_badge or "") .. " ")
+      or (" 2 󰓇 Playlists" .. (active_tab == 2 and count_badge or "") .. " "),
+    " 3  Favoritos" .. (active_tab == 3 and count_badge or "") .. " ",
+    " 4 󰄧 " .. top_modes[top_mode_idx].label .. (active_tab == 4 and count_badge or "") .. " ",
+    " 5 󰓃 Dispositivos" .. (active_tab == 5 and count_badge or "") .. " ",
   }
   local tab_line = "  "
   local tab_line_idx = #lines
@@ -316,26 +352,48 @@ function M.render()
     table.insert(hls, th)
   end
 
-  -- Row 14: Sub-divider
-  local div2 = " " .. string.rep("─", math.max(10, w - 2))
-  table.insert(lines, div2)
-  table.insert(hls, { #lines - 1, 0, #div2, "SpotifyMuted" })
+  vim.bo[header_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(header_buf, 0, -1, false, lines)
+  vim.bo[header_buf].modifiable = false
 
-  list_start_lnum = #lines + 1
-  local max_rows = math.max(3, h - #lines - 1)
+  vim.api.nvim_buf_clear_namespace(header_buf, header_ns, 0, -1)
+  for _, hl in ipairs(hls) do
+    add_hl(header_buf, header_ns, hl[1], hl[2], hl[3], hl[4])
+  end
+
+  refresh_cover_art(false)
+end
+
+--- Renders ONLY the scrollable lower list pane (`list_buf`), preserving scroll viewport unless `reset_cursor` is true.
+function M.render_list(reset_cursor)
+  if not M.is_open() or not list_buf or not vim.api.nvim_buf_is_valid(list_buf) then
+    return
+  end
+
+  local saved_view = nil
+  if not reset_cursor and vim.api.nvim_get_current_win() == list_win then
+    saved_view = vim.fn.winsaveview()
+  end
+
+  local w = vim.api.nvim_win_get_width(list_win)
+  local snap = state.snapshot
+  local trk = snap.track
+  local curr_uri = trk and trk.uri or ""
+  last_rendered_track_uri = curr_uri
+
+  local lines = {}
+  local hls = {}
 
   if tab_loading then
     local loading_str = "   󰔟 Cargando datos desde Spotify Web API..."
     table.insert(lines, loading_str)
-    table.insert(hls, { #lines - 1, 0, #loading_str, "SpotifyMuted" })
+    table.insert(hls, { 0, 0, #loading_str, "SpotifyMuted" })
   elseif #tab_items == 0 then
     local empty_str = "   (Sin elementos para mostrar en esta pestaña)"
     table.insert(lines, empty_str)
-    table.insert(hls, { #lines - 1, 0, #empty_str, "SpotifyMuted" })
+    table.insert(hls, { 0, 0, #empty_str, "SpotifyMuted" })
   else
-    local curr_uri = trk and trk.uri or ""
-    for i = 1, math.min(#tab_items, max_rows + 30) do
-      local it = tab_items[i]
+    for i, it in ipairs(tab_items) do
       local row_text = ""
       local is_active_row = false
 
@@ -348,16 +406,26 @@ function M.render()
         local col_title = math.floor(avail * 0.46)
         local col_meta = avail - col_title
         local meta = (it.artist or "") .. ((it.album and it.album ~= "") and (" • " .. it.album) or "")
-        row_text = marker .. num .. pad_cells(it.name or "", col_title) .. "  " .. pad_cells(meta, col_meta) .. "  " .. dur
+        row_text = marker
+          .. num
+          .. pad_cells(it.name or "", col_title)
+          .. "  "
+          .. pad_cells(meta, col_meta)
+          .. "  "
+          .. dur
       elseif it.kind == "playlist" then
         is_active_row = (snap.context_uri ~= nil and snap.context_uri == it.uri)
         local marker = is_active_row and " ▶ " or "   "
         local num = string.format("%2d. ", i)
         local avail = math.max(20, w - 22)
         local badge = string.format("%3d pistas", it.total_tracks or 0)
-        row_text = marker .. num .. pad_cells("󰓇 " .. (it.name or ""), math.floor(avail * 0.58))
-          .. "  " .. pad_cells("por " .. (it.owner or ""), avail - math.floor(avail * 0.58))
-          .. "  " .. badge
+        row_text = marker
+          .. num
+          .. pad_cells("󰓇 " .. (it.name or ""), math.floor(avail * 0.58))
+          .. "  "
+          .. pad_cells("por " .. (it.owner or ""), avail - math.floor(avail * 0.58))
+          .. "  "
+          .. badge
       elseif it.kind == "device" then
         is_active_row = it.is_active == true
         local marker = is_active_row and " ● " or " ○ "
@@ -378,16 +446,25 @@ function M.render()
     end
   end
 
-  vim.bo[main_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(main_buf, 0, -1, false, lines)
-  vim.bo[main_buf].modifiable = false
+  vim.bo[list_buf].modifiable = true
+  vim.api.nvim_buf_set_lines(list_buf, 0, -1, false, lines)
+  vim.bo[list_buf].modifiable = false
 
-  vim.api.nvim_buf_clear_namespace(main_buf, ns, 0, -1)
+  vim.api.nvim_buf_clear_namespace(list_buf, list_ns, 0, -1)
   for _, hl in ipairs(hls) do
-    add_hl(main_buf, hl[1], hl[2], hl[3], hl[4])
+    add_hl(list_buf, list_ns, hl[1], hl[2], hl[3], hl[4])
   end
 
-  refresh_cover_art(false)
+  if reset_cursor then
+    pcall(vim.api.nvim_win_set_cursor, list_win, { 1, 0 })
+  elseif saved_view and vim.api.nvim_get_current_win() == list_win then
+    pcall(vim.fn.winrestview, saved_view)
+  end
+end
+
+function M.render()
+  M.render_header()
+  M.render_list(false)
 end
 
 function M.load_active_tab()
@@ -396,7 +473,8 @@ function M.load_active_tab()
   end
   tab_loading = true
   tab_items = {}
-  M.render()
+  M.render_header()
+  M.render_list(true)
 
   if active_tab == 1 then
     ipc.request("queue.get", {}, function(err, res)
@@ -418,7 +496,8 @@ function M.load_active_tab()
         end
         tab_items = out
       end
-      M.render()
+      M.render_header()
+      M.render_list(true)
     end)
   elseif active_tab == 2 then
     if opened_playlist then
@@ -432,7 +511,8 @@ function M.load_active_tab()
           end
           tab_items = res
         end
-        M.render()
+        M.render_header()
+        M.render_list(true)
       end)
     else
       ipc.request("playlists.list", { limit = 50 }, function(err, res)
@@ -443,7 +523,8 @@ function M.load_active_tab()
           end
           tab_items = res
         end
-        M.render()
+        M.render_header()
+        M.render_list(true)
       end)
     end
   elseif active_tab == 3 then
@@ -455,7 +536,8 @@ function M.load_active_tab()
         end
         tab_items = res
       end
-      M.render()
+      M.render_header()
+      M.render_list(true)
     end)
   elseif active_tab == 4 then
     local mode = top_modes[top_mode_idx]
@@ -469,7 +551,8 @@ function M.load_active_tab()
         end
         tab_items = res
       end
-      M.render()
+      M.render_header()
+      M.render_list(true)
     end)
   elseif active_tab == 5 then
     ipc.request("player.devices", {}, function(err, res)
@@ -480,7 +563,8 @@ function M.load_active_tab()
         end
         tab_items = res
       end
-      M.render()
+      M.render_header()
+      M.render_list(true)
     end)
   end
 end
@@ -489,8 +573,8 @@ local function selected_item()
   if not M.is_open() then
     return nil, nil
   end
-  local cursor = vim.api.nvim_win_get_cursor(main_win)
-  local idx = cursor[1] - list_start_lnum + 1
+  local cursor = vim.api.nvim_win_get_cursor(list_win)
+  local idx = cursor[1]
   if idx >= 1 and idx <= #tab_items then
     return tab_items[idx], idx
   end
@@ -678,46 +762,93 @@ local function setup_keymaps(buf)
   end, "Refrescar estado y pestaña")
 end
 
+local function reposition_windows()
+  if not M.is_open() then
+    return
+  end
+  local w, header_h, list_h, top_row, list_row, col = compute_geometry()
+  pcall(vim.api.nvim_win_set_config, header_win, {
+    relative = "editor",
+    row = top_row,
+    col = col,
+    width = w,
+    height = header_h,
+  })
+  pcall(vim.api.nvim_win_set_config, list_win, {
+    relative = "editor",
+    row = list_row,
+    col = col,
+    width = w,
+    height = list_h,
+  })
+  M.render()
+end
+
 function M.open()
   if M.is_open() then
-    vim.api.nvim_set_current_win(main_win)
+    vim.api.nvim_set_current_win(list_win)
     return
   end
 
   ipc.connect()
-  local w, h, row, col = compute_geometry()
+  local w, header_h, list_h, top_row, list_row, col = compute_geometry()
   local dcfg = config.options.dashboard
 
-  main_buf = vim.api.nvim_create_buf(false, true)
-  vim.bo[main_buf].buftype = "nofile"
-  vim.bo[main_buf].bufhidden = "wipe"
-  vim.bo[main_buf].swapfile = false
-  vim.bo[main_buf].filetype = "spotify-dashboard"
+  -- 1. Fixed Upper Pane (Now Playing + Progress + Controls + Tabs, never scrolls!)
+  header_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[header_buf].buftype = "nofile"
+  vim.bo[header_buf].bufhidden = "wipe"
+  vim.bo[header_buf].swapfile = false
+  vim.bo[header_buf].filetype = "spotify-dashboard-header"
 
-  main_win = vim.api.nvim_open_win(main_buf, true, {
+  header_win = vim.api.nvim_open_win(header_buf, false, {
     relative = "editor",
-    row = row,
+    row = top_row,
     col = col,
     width = w,
-    height = h,
+    height = header_h,
     style = "minimal",
-    border = dcfg.border or "rounded",
+    -- Top rounded frame without bottom border so it fuses seamlessly into list_win's ├───┤ top border
+    border = { "╭", "─", "╮", "│", "", "", "", "│" },
     title = " 󰓇 Spotify Player ",
     title_pos = "left",
+    focusable = false,
+    zindex = 50,
+  })
+  vim.wo[header_win].wrap = false
+  vim.wo[header_win].winhl = "FloatBorder:SpotifyBorder,FloatTitle:SpotifyGreen"
+
+  -- 2. Scrollable Lower List Pane (focused; scrolls songs independently below the header!)
+  list_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[list_buf].buftype = "nofile"
+  vim.bo[list_buf].bufhidden = "wipe"
+  vim.bo[list_buf].swapfile = false
+  vim.bo[list_buf].filetype = "spotify-dashboard"
+
+  list_win = vim.api.nvim_open_win(list_buf, true, {
+    relative = "editor",
+    row = list_row,
+    col = col,
+    width = w,
+    height = list_h,
+    style = "minimal",
+    -- T-junction top border joins header_win's side walls into a single continuous rounded box
+    border = { "├", "─", "┤", "│", "╯", "─", "╰", "│" },
     footer = " <CR> Play │ o Abrir Playlist │ <BS> Atrás │ Q Encolar │ a +Playlist │ c Crear │ / Buscar │ q Cerrar ",
     footer_pos = "center",
     zindex = 50,
   })
-  vim.wo[main_win].cursorline = true
-  vim.wo[main_win].wrap = false
-  vim.wo[main_win].winhl = "FloatBorder:SpotifyBorder,FloatTitle:SpotifyGreen"
+  vim.wo[list_win].cursorline = true
+  vim.wo[list_win].wrap = false
+  vim.wo[list_win].scrolloff = 2
+  vim.wo[list_win].winhl = "FloatBorder:SpotifyBorder,FloatFooter:SpotifyMuted"
 
-  -- Docked cover art virtual terminal sub-window (renders 24-bit TrueColor ANSI half-blocks in C!)
+  -- 3. Docked Cover Art Virtual Terminal Sub-Window (anchored inside fixed `header_win`)
   art_buf = vim.api.nvim_create_buf(false, true)
   vim.bo[art_buf].bufhidden = "wipe"
   art_win = vim.api.nvim_open_win(art_buf, false, {
     relative = "win",
-    win = main_win,
+    win = header_win,
     row = 0,
     col = 2,
     width = dcfg.art_cols or 22,
@@ -730,22 +861,26 @@ function M.open()
   vim.wo[art_win].winhl = "FloatBorder:SpotifyMuted"
   art_chan = vim.api.nvim_open_term(art_buf, {})
 
-  setup_keymaps(main_buf)
+  setup_keymaps(list_buf)
 
   vim.api.nvim_create_autocmd("WinClosed", {
-    buffer = main_buf,
+    buffer = list_buf,
     once = true,
     callback = function()
       vim.schedule(M.close)
     end,
   })
 
-  M.render()
+  resize_autocmd_id = vim.api.nvim_create_autocmd("VimResized", {
+    callback = function()
+      reposition_windows()
+    end,
+  })
+
+  M.render_header()
   M.load_active_tab()
   last_art_key = nil
   refresh_cover_art(true)
-
-  pcall(vim.api.nvim_win_set_cursor, main_win, { list_start_lnum, 0 })
 end
 
 function M.toggle()
@@ -756,9 +891,16 @@ function M.toggle()
   end
 end
 
-state.on_change(function()
-  if M.is_open() then
-    M.render()
+state.on_change(function(snap)
+  if not M.is_open() then
+    return
+  end
+  -- Always update the sticky header (progress bar, play/pause icon, volume, liked heart)
+  M.render_header()
+  -- Only re-render the list buffer if the currently playing track URI changed (to move the `▶` marker)
+  local curr_uri = snap and snap.track and snap.track.uri or ""
+  if curr_uri ~= last_rendered_track_uri then
+    M.render_list(false)
   end
 end)
 

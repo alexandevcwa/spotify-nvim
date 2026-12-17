@@ -1,6 +1,8 @@
 -- End-to-End Headless Verification for spotify-nvim (Rust Daemon <-> Neovim Lua UI)
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(root)
+vim.o.lines = 38
+vim.o.columns = 120
 
 local sock = string.format("/tmp/spotify-nvim-e2e-%d.sock", vim.fn.getpid())
 local data_dir = string.format("/tmp/spotify-nvim-e2e-data-%d", vim.fn.getpid())
@@ -88,18 +90,94 @@ vim.wait(350, function()
 end)
 
 local wins = vim.api.nvim_list_wins()
-if #wins < 3 then
-  -- Root window + Main Dashboard float + Cover Art virtual terminal float
-  fail("Expected main dashboard + docked cover art sub-window, got " .. tostring(#wins) .. " windows")
+if #wins < 4 then
+  -- Root window + Fixed Header float + Scrollable List float + Cover Art virtual terminal float
+  fail("Expected header_win + list_win + art_win floats (4 total), got " .. tostring(#wins) .. " windows")
 end
 
-local dash_buf = vim.api.nvim_win_get_buf( vim.api.nvim_get_current_win() )
+-- Identify header_win, list_win, and art_win and verify exact border fusion & zero overlap
+local list_win = vim.api.nvim_get_current_win()
+local header_win, art_win = nil, nil
+for _, wid in ipairs(wins) do
+  local b = vim.api.nvim_win_get_buf(wid)
+  if vim.bo[b].filetype == "spotify-dashboard-header" then
+    header_win = wid
+  elseif wid ~= list_win and vim.api.nvim_win_get_config(wid).relative ~= "" then
+    art_win = wid
+  end
+end
+if not header_win or not art_win then
+  fail("Could not locate header_win or art_win")
+end
+
+-- Verify screen coordinates: art_win must stay strictly inside header_win and above list_win
+local h_pos = vim.fn.win_screenpos(header_win) -- 1-based interior row, col
+local l_pos = vim.fn.win_screenpos(list_win)
+local a_pos = vim.fn.win_screenpos(art_win)
+local h_height = vim.api.nvim_win_get_height(header_win)
+local a_height = vim.api.nvim_win_get_height(art_win)
+
+-- list_win's top border sits at l_pos[1] - 1, which must equal h_pos[1] + h_height (0 gap, 0 overlap)
+if (l_pos[1] - 1) ~= (h_pos[1] + h_height) then
+  fail(string.format(
+    "Border seam mismatch: header interior ends at %d, list top border at %d",
+    h_pos[1] + h_height - 1,
+    l_pos[1] - 1
+  ))
+end
+
+-- Inject 35 mock songs into list_buf via queue or simulate deep scroll with G
+local header_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(header_win), 0, -1, false)
+local header_joined = table.concat(header_lines, "\n")
+if not header_joined:find("Veridis Quo", 1, true) then
+  fail("Header buffer missing Now Playing title:\n" .. header_joined)
+end
+
+local dash_buf = vim.api.nvim_win_get_buf(list_win)
 local dash_lines = vim.api.nvim_buf_get_lines(dash_buf, 0, -1, false)
 local joined = table.concat(dash_lines, "\n")
 if not joined:find("Veridis Quo", 1, true) or not joined:find("Aerodynamic", 1, true) then
-  fail("Dashboard buffer missing expected Now Playing / Queue tracks:\n" .. joined)
+  fail("List buffer missing expected Queue tracks:\n" .. joined)
 end
-print("Dashboard rendered " .. tostring(#dash_lines) .. " lines cleanly.")
+
+-- Simulate a 40-track queue in list_buf and scroll all the way to the bottom (`G`)
+vim.bo[dash_buf].modifiable = true
+local extra = {}
+for i = 4, 40 do
+  table.insert(extra, string.format("   %2d. Track Number %d   Artist • Album   03:45", i, i))
+end
+vim.api.nvim_buf_set_lines(dash_buf, -1, -1, false, extra)
+vim.bo[dash_buf].modifiable = false
+
+vim.api.nvim_feedkeys("G", "x", false)
+vim.cmd("redraw")
+local cur_after_scroll = vim.api.nvim_win_get_cursor(list_win)[1]
+if cur_after_scroll ~= 40 then
+  fail("Expected cursor at row 40 after G, got " .. tostring(cur_after_scroll))
+end
+local view_after_scroll = vim.fn.winsaveview()
+if view_after_scroll.topline <= 1 then
+  fail("Expected list_win to scroll topline > 1 on 40-item queue, got topline=" .. tostring(view_after_scroll.topline))
+end
+
+-- Confirm art_win did NOT overlap list_win after scrolling and header_win did NOT scroll
+local a_pos_after = vim.fn.win_screenpos(art_win)
+local art_bottom_row = a_pos_after[1] + a_height -- includes bottom border of art_win
+if art_bottom_row >= l_pos[1] then
+  fail(string.format("Cover art bottom (%d) overlapped list_win interior (%d)!", art_bottom_row, l_pos[1]))
+end
+
+-- Wait 1.1s for a 1-second progress tick (`state.tick`) and verify scroll position did NOT reset!
+state.update_tick({ progress_ms = 140000, duration_ms = 345000, is_playing = true })
+vim.wait(100, function() return false end)
+local view_after_tick = vim.fn.winsaveview()
+if view_after_tick.topline ~= view_after_scroll.topline or vim.api.nvim_win_get_cursor(list_win)[1] ~= 40 then
+  fail("Progress tick disturbed list_win scroll position!")
+end
+print(string.format(
+  "Split-pane verified: header=[row %d..%d], art=[row %d..%d], list=[row %d+, topline=%d, cursor=%d]",
+  h_pos[1], h_pos[1] + h_height - 1, a_pos_after[1], art_bottom_row, l_pos[1], view_after_tick.topline, 40
+))
 
 -- Switch to Tab 2 (Playlists) and Tab 5 (Devices) via keymaps
 vim.api.nvim_feedkeys("2", "x", false)

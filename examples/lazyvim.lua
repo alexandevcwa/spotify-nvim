@@ -22,7 +22,7 @@ return {
       },
       dashboard = {
         width = 94,
-        height = 25,
+        height = 28,
         art_cols = 22,
         art_rows = 10,
         border = "rounded",
